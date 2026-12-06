@@ -117,24 +117,38 @@ def run_cycle(config: dict) -> int:
         total_matched = sum(len(r.matched_runners) for r in results)
         total_unmatched = sum(len(r.unmatched_runners) for r in results)
         matched_events = [r for r in results if r.portal_event is not None]
+        writable_events = [
+            r for r in results
+            if r.portal_event is not None and not r.unmatched_runners and not r.rejection_reason
+        ]
+        rejected_events = [r for r in results if r.rejection_reason or r.unmatched_runners]
+
         logger.info(
-            "Matching complete: %s events matched, %s runners matched, %s runners unmatched",
-            len(matched_events), total_matched, total_unmatched,
+            "Matching complete: %s events matched to portal, %s fully matched, %s runners matched, %s runners unmatched, %s rejected",
+            len(matched_events),
+            len(writable_events),
+            total_matched,
+            total_unmatched,
+            len(rejected_events),
         )
 
-        # Log unmatched runners for review.
+        # Log unmatched/rejected runners for review.
         for r in results:
-            if r.unmatched_runners:
-                logger.info(
-                    "Event '%s' (portal %s): unmatched runners %s",
-                    r.event_name, r.portal_event.id if r.portal_event else None,
+            if r.unmatched_runners or r.rejection_reason:
+                logger.warning(
+                    "Event '%s' (portal %s): rejected=%s unmatched runners=%s",
+                    r.event_name,
+                    r.portal_event.id if r.portal_event else None,
+                    r.rejection_reason,
                     r.unmatched_runners,
                 )
 
-        store_result = store_all(conn, matched_events)
+        store_result = store_all(conn, writable_events)
         logger.info(
-            "Stored %s lay price row(s) across %s fixture(s) (skipped %s empty)",
-            store_result.written, store_result.fixtures, store_result.skipped_fixtures,
+            "Stored %s lay price row(s) across %s fixture(s) (skipped %s empty/rejected)",
+            store_result.written,
+            store_result.fixtures,
+            store_result.skipped_fixtures + len(rejected_events),
         )
         return 0
     finally:

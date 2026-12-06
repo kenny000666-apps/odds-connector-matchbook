@@ -25,9 +25,14 @@ it only matches onto existing rows.
    (lowest `decimal-odds`, `side=='lay'`, `available-amount > 0`) per runner
    in the `Match Odds` market (never assumes `markets[0]`).
 2. `matcher.py` — normalises names (lowercase, strip punctuation, collapse
-   whitespace); matches the event onto `events` (name equality + start_time
-   within ±15 min) and each runner onto `selections` (normalised name
-   equality).
+   whitespace) and canonicalises `vs`/`v` event separators; matches the event
+   onto `events` by safe identity (normalised event-name equality or the same
+   parsed home/away team pair) AND `start_time` within ±15 min.
+   It then maps Matchbook runners onto portal football 1X2 selections by role:
+   home-team runner -> `Home`, away-team runner -> `Away`, draw runner -> `Draw`.
+   This is required because the portal stores 1X2 outcomes as
+   `selections.name in ('Home','Draw','Away')` (market `1x2`), not as team
+   names. Unmatched/ambiguous runners are rejected and not written.
 3. `store.py` — resolves `exchange_id` by `code='matchbook'` and upserts one
    row per matched runner into `exchange_lay_odds` with `source='matchbook'`,
    transactional per fixture.
@@ -111,7 +116,7 @@ spec:
         spec:
           containers:
           - name: connector
-            image: ghcr.io/kenny000666-apps/odds-connector-matchbook:0.1.0
+            image: ghcr.io/kenny000666-apps/odds-connector-matchbook:0.1.1
             env:
             - name: DATABASE_URL
               valueFrom:

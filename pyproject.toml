@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "odds-connector-matchbook"
-version = "0.1.0"
+version = "0.1.1"
 description = "Standalone Matchbook lay-price connector for football (polls public feed, upserts into exchange_lay_odds)"
 readme = "README.md"
 requires-python = ">=3.10"
