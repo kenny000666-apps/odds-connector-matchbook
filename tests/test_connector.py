@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from matcher import (
     match_all,
     match_event,
+    match_runners,
     normalise_name,
     parse_iso_utc,
     PortalEvent,
@@ -31,7 +32,8 @@ class FakeCursor:
     def execute(self, sql, params=None):
         if self.conn is not None:
             self.conn.last_sql = sql
-        self._rows = self.conn._rows_for(sql)
+            self.conn.last_params = params
+        self._rows = self.conn._rows_for(sql, params)
         self._index = 0
         return None
 
@@ -59,19 +61,19 @@ class FakeConn:
         self.selections_by_event = selections_by_event
         self.committed = False
         self.last_sql = None
+        self.last_params = None
 
     def cursor(self, row_factory=None):
         return FakeCursor(self)
 
-    def _rows_for(self, sql):
+    def _rows_for(self, sql, params=None):
         sql = (sql or "")
         if " FROM exchanges" in sql:
             return self.exchanges_rows
-        if "selections" in sql:
-            rows = []
-            for sel_list in self.selections_by_event.values():
-                rows.extend(sel_list)
-            return rows
+        if "FROM selections" in sql:
+            # params are (event_id, market)
+            event_id = params[0] if params else None
+            return list(self.selections_by_event.get(event_id, []))
         if "events" in sql:
             return self.events_rows
         return []
@@ -158,6 +160,77 @@ def test_store_uses_matchbook_source():
     assert len(fw.rows) == 1
 
 
+def test_match_runners_maps_team_names_to_portal_1x2_roles():
+    # Portal event is Fulham (home) v Brentford (away); portal selections are 1X2 roles.
+    portal_event = PortalEvent(
+        id=55,
+        external_id="eng/pl/fulham-v-brentford/winner",
+        name="Fulham v Brentford",
+        start_time=datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc),
+        normalised_name="fulham v brentford",
+    )
+    selections_by_event = {
+        55: [
+            {"id": 501, "name": "Home", "market": "1x2"},
+            {"id": 502, "name": "Draw", "market": "1x2"},
+            {"id": 503, "name": "Away", "market": "1x2"},
+        ]
+    }
+    conn = FakeConn(exchanges_rows=[], events_rows=[], selections_by_event=selections_by_event)
+
+    mb_runners = [
+        RunnerLayPrice(9001, "Fulham v Brentford", "2026-12-06T15:00:00Z", "Match Odds", 1, "Fulham", 2.10, 120.0),
+        RunnerLayPrice(9001, "Fulham v Brentford", "2026-12-06T15:00:00Z", "Match Odds", 2, "Brentford", 3.40, 80.0),
+        RunnerLayPrice(9001, "Fulham v Brentford", "2026-12-06T15:00:00Z", "Match Odds", 3, "Draw", 3.60, 60.0),
+    ]
+
+    matched, unmatched, reason = match_runners(mb_runners, portal_event, conn)
+
+    assert unmatched == []
+    assert reason is None
+    by_sel = {r.selection_id: r for r in matched}
+    # Fulham is home team in portal event name => maps to Home selection
+    assert by_sel[501].selection_name == "Home"
+    assert by_sel[501].lay_odds == 2.10
+    # Brentford is away team => maps to Away selection
+    assert by_sel[503].selection_name == "Away"
+    assert by_sel[503].lay_odds == 3.40
+    # Draw runner maps to Draw selection
+    assert by_sel[502].selection_name == "Draw"
+    assert by_sel[502].lay_odds == 3.60
+
+
+def test_match_runners_unmatched_or_ambiguous_runner_is_not_written():
+    portal_event = PortalEvent(
+        id=55,
+        external_id="eng/pl/fulham-v-brentford/winner",
+        name="Fulham v Brentford",
+        start_time=datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc),
+        normalised_name="fulham v brentford",
+    )
+    selections_by_event = {
+        55: [
+            {"id": 501, "name": "Home", "market": "1x2"},
+            {"id": 502, "name": "Draw", "market": "1x2"},
+            {"id": 503, "name": "Away", "market": "1x2"},
+        ]
+    }
+    conn = FakeConn(exchanges_rows=[], events_rows=[], selections_by_event=selections_by_event)
+
+    # "Leeds" does not correspond to home/away/draw for this event -> unmatched, no write.
+    mb_runners = [
+        RunnerLayPrice(9001, "Fulham v Brentford", "2026-12-06T15:00:00Z", "Match Odds", 1, "Fulham", 2.10, 120.0),
+        RunnerLayPrice(9001, "Fulham v Brentford", "2026-12-06T15:00:00Z", "Match Odds", 9, "Leeds", 5.00, 10.0),
+    ]
+
+    matched, unmatched, reason = match_runners(mb_runners, portal_event, conn)
+
+    assert [r.selection_id for r in matched] == [501]  # only safe Fulham/Home mapping written
+    assert unmatched == ["Leeds"]
+    assert reason is not None
+    assert "Leeds" in reason
+
+
 def test_match_all_structure():
     # Synthetic Matchbook events with lay prices
     mb_events = [
@@ -177,6 +250,12 @@ def test_match_all_structure():
                     event_start="2026-12-04T19:30:00.000Z",
                     market_name="Match Odds", runner_id=2, runner_name="Fulham",
                     lay_odds=4.50, available_size=50.0,
+                ),
+                RunnerLayPrice(
+                    event_id=1001, event_name="Man City v Fulham",
+                    event_start="2026-12-04T19:30:00.000Z",
+                    market_name="Match Odds", runner_id=3, runner_name="Draw",
+                    lay_odds=3.80, available_size=30.0,
                 ),
             ],
         ),
@@ -203,10 +282,12 @@ def test_match_all_structure():
             normalised_name="man city v fulham",
         ),
     ]
+    # Portal football selections are 1X2 role rows (Home/Draw/Away), not team names.
     selections_by_event = {
         1: [
-            {"id": 10, "name": "Man City", "market": "Match Odds"},
-            {"id": 11, "name": "Fulham", "market": "Match Odds"},
+            {"id": 10, "name": "Home", "market": "1x2"},
+            {"id": 11, "name": "Draw", "market": "1x2"},
+            {"id": 12, "name": "Away", "market": "1x2"},
         ],
     }
 
@@ -218,12 +299,16 @@ def test_match_all_structure():
     matched_event = results[0]
     assert matched_event.portal_event is not None
     assert matched_event.portal_event.id == 1
-    assert len(matched_event.matched_runners) == 2
-    assert matched_event.matched_runners[0].selection_id == 10
-    assert matched_event.matched_runners[0].lay_odds == 1.95
-    assert matched_event.matched_runners[1].selection_id == 11
-    assert matched_event.matched_runners[1].lay_odds == 4.50
+    assert len(matched_event.matched_runners) == 3
+    by_sel = {r.selection_id: r for r in matched_event.matched_runners}
+    assert by_sel[10].selection_name == "Home"
+    assert by_sel[10].lay_odds == 1.95
+    assert by_sel[12].selection_name == "Away"
+    assert by_sel[12].lay_odds == 4.50
+    assert by_sel[11].selection_name == "Draw"
+    assert by_sel[11].lay_odds == 3.80
     assert matched_event.unmatched_runners == []
+    assert matched_event.rejection_reason is None
 
     unmatched_event = results[1]
     assert unmatched_event.portal_event is None
